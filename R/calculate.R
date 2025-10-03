@@ -9,13 +9,17 @@
 #'        for which the calculation is to be performed.
 #' @param model_name The name of the model configuration block in the YAML
 #'        (e.g., "plgf_model"). Defaults to "plgf_model".
-#' @return The final calculated result after applying all steps.
 #' @param transformations A named list of custom transformation functions.
 #'        Defaults to a list of basic transformations: `center_variable`,
 #'        `square_variable`, `log_transform`, `exp_transform`. If you provide
 #'        your own list, the default base transformations will not be included
 #'        unless you explicitly add them. Provide `list()` to exclude all defaults
 #'        and use only what's in the YAML if those functions are globally available.
+#' @param log_calculations Logical indicating whether to log calculations to JSON.
+#'        Default is FALSE. When TRUE, creates a detailed log file.
+#' @param log_dir Directory where log files should be saved when logging is enabled.
+#'        Default is "rydra_logs" in the current working directory.
+#' @return The final calculated result after applying all steps.
 #' @export
 #' @examples
 #' \dontrun{
@@ -42,7 +46,14 @@
   exp_transform = Rydra::exp_transform
 )
 
-rydra_calculate <- function(config_path, data, model_name = "plgf_model", transformations = .default_rydra_transformations) {
+rydra_calculate <- function(config_path, data, model_name = "plgf_model", 
+                          transformations = .default_rydra_transformations,
+                          log_calculations = FALSE, log_dir = "rydra_logs") {
+  # Start timing if logging is enabled
+  if (log_calculations) {
+    start_time <- Sys.time()
+    calculation_steps <- list(config_path = config_path)
+  }
   # 1. Load and validate configuration
   config <- load_config(config_path)
   validate_config(config, model_name, data)
@@ -72,6 +83,10 @@ rydra_calculate <- function(config_path, data, model_name = "plgf_model", transf
   # Pass the specific model_config for transformation rules,
   # the full config for global elements like 'centering',
   # data, and the list of available transformation R functions.
+  if (log_calculations) {
+    calculation_steps$transformations_applied <- model_config$transformations
+  }
+  
   transformed_data_df <- apply_transformations(
     model_yaml_config = model_config,
     data = as.data.frame(data_list),
@@ -81,7 +96,17 @@ rydra_calculate <- function(config_path, data, model_name = "plgf_model", transf
   transformed_data_list <- as.list(transformed_data_df)
 
   # 3. Calculate sum of coefficients from factors
-  factor_coeffs_sum <- apply_factors(config = config, data = transformed_data_list, model_name = model_name)
+  if (log_calculations) {
+    calculation_steps$factor_coefficients <- list()
+  }
+  
+  factor_coeffs_sum <- apply_factors(config = config, data = transformed_data_list, 
+                                    model_name = model_name,
+                                    log_steps = if(log_calculations) calculation_steps else NULL)
+  
+  if (log_calculations) {
+    calculation_steps$factor_sum <- factor_coeffs_sum
+  }
 
   # 4. Calculate the "base" model prediction
   # Sum of: intercepts.baseline + sum(coefficients * data_values)
@@ -90,10 +115,21 @@ rydra_calculate <- function(config_path, data, model_name = "plgf_model", transf
   base_score <- 0
   if (!is.null(model_config$intercepts$baseline) && is.numeric(model_config$intercepts$baseline)) {
     base_score <- model_config$intercepts$baseline
+    if (log_calculations) {
+      calculation_steps$baseline_intercept <- base_score
+    }
   } else {
     warning("Baseline intercept (intercepts.baseline) not found or not numeric in model config. Defaulting to 0.")
+    if (log_calculations) {
+      calculation_steps$baseline_intercept <- 0
+    }
   }
+  
+  if (log_calculations) {
+    calculation_steps$coefficients_applied <- list()
 
+  }
+  
   # Add sum of (coefficients * data_values)
   # These coefficients directly map to variables in the (transformed) data
   if (!is.null(model_config$coefficients) && is.list(model_config$coefficients)) {
@@ -151,7 +187,16 @@ rydra_calculate <- function(config_path, data, model_name = "plgf_model", transf
           warning(paste0("Data value for coefficient '", coeff_name, "' has length > 1. Using the first element."))
           data_value_for_coeff <- data_value_for_coeff[1]
         }
-        base_score <- base_score + (coeff_value * data_value_for_coeff)
+        contribution <- coeff_value * data_value_for_coeff
+        base_score <- base_score + contribution
+        
+        if (log_calculations) {
+          calculation_steps$coefficients_applied[[coeff_name]] <- list(
+            coefficient = coeff_value,
+            data_value = data_value_for_coeff,
+            contribution = contribution
+          )
+        }
       } else {
         # This warning will trigger for coefficients like 'afro_caribbean', 'smoking', etc.
         # if they are not present as variables in `transformed_data_list`.
@@ -199,17 +244,39 @@ rydra_calculate <- function(config_path, data, model_name = "plgf_model", transf
       }
     }
   }
+  
+  if (log_calculations) {
+    calculation_steps$base_score <- base_score
+  }
 
   # 5. Calculate sum of conditional coefficients
   #    Pass model_config (which is config[[model_name]]) and transformed_data_list
-  conditional_coeffs_sum <- apply_conditions(model_config = model_config, data = transformed_data_list)
+  if (log_calculations) {
+    calculation_steps$conditional_coefficients <- list()
+  }
+  
+  conditional_coeffs_sum <- apply_conditions(model_config = model_config, 
+                                            data = transformed_data_list,
+                                            log_steps = if(log_calculations) calculation_steps else NULL)
+  
+  if (log_calculations) {
+    calculation_steps$conditional_sum <- conditional_coeffs_sum
+  }
 
   # Sum all components for the total score before output transformation
   total_score <- base_score + factor_coeffs_sum + conditional_coeffs_sum
+  
+  if (log_calculations) {
+    calculation_steps$total_score <- total_score
+  }
 
   # 6. Apply output transformation
   final_result <- total_score
   if (!is.null(model_config$output_transformation) && nzchar(model_config$output_transformation)) {
+    if (log_calculations) {
+      calculation_steps$output_transformation <- model_config$output_transformation
+    }
+    
     # The output transformation formula needs access to 'result' (total_score)
     # and potentially other config values.
     eval_env_output <- new.env(parent = emptyenv())
@@ -221,7 +288,27 @@ rydra_calculate <- function(config_path, data, model_name = "plgf_model", transf
     }, error = function(e) {
       stop(paste0("Error evaluating output transformation '", model_config$output_transformation, "': ", e$message))
     })
+  } else if (log_calculations) {
+    calculation_steps$output_transformation <- "none"
   }
 
+  # Write log if enabled
+  if (log_calculations) {
+    end_time <- Sys.time()
+    execution_time <- as.numeric(difftime(end_time, start_time, units = "secs"))
+    
+    log_entry <- create_log_entry(
+      config = config,
+      model_name = model_name,
+      input_data = data,
+      transformed_data = transformed_data_list,
+      calculation_steps = calculation_steps,
+      final_result = final_result,
+      execution_time = execution_time
+    )
+    
+    write_log_json(log_entry, log_dir = log_dir)
+  }
+  
   return(final_result)
 }

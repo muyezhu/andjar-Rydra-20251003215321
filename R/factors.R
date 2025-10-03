@@ -7,9 +7,10 @@
 #' @param config A list representing the parsed YAML configuration.
 #' @param data A list containing the input data.
 #' @param model_name The name of the model configuration block in the YAML.
+#' @param log_steps Optional list to store logging information.
 #' @return A numeric value representing the sum of coefficients from all factors.
 #' @keywords internal
-apply_factors <- function(config, data, model_name) {
+apply_factors <- function(config, data, model_name, log_steps = NULL) {
   model_config <- config[[model_name]]
   factors_list <- model_config$factors
   if (is.null(factors_list) || length(factors_list) == 0) {
@@ -47,6 +48,14 @@ apply_factors <- function(config, data, model_name) {
 
       if (valid_path && is.numeric(current_val)) {
         total_factor_coefficient <- total_factor_coefficient + current_val
+        
+        if (!is.null(log_steps)) {
+          log_steps$factor_coefficients[[factor_name]] <- list(
+            data_value = data_value,
+            coefficient_path = matched_level$coefficient,
+            coefficient_value = current_val
+          )
+        }
       } else {
         # This case should ideally be caught by the validator
         warning(paste0("Coefficient for factor '", factor_name, "' level '", data_value, "' is invalid or not found."))
@@ -69,9 +78,10 @@ apply_factors <- function(config, data, model_name) {
 #'        (e.g., `config[[model_name]]`), which might contain a `conditions` list.
 #' @param data A list containing the input data (typically transformed data).
 #'        Formulas in conditions will be evaluated against this data.
+#' @param log_steps Optional list to store logging information.
 #' @return A numeric value representing the sum of coefficients from all met conditions.
 #' @keywords internal
-apply_conditions <- function(model_config, data) {
+apply_conditions <- function(model_config, data, log_steps = NULL) {
   if (is.null(model_config) || is.null(model_config$conditions) || length(model_config$conditions) == 0) {
     return(0)
   }
@@ -137,11 +147,28 @@ apply_conditions <- function(model_config, data) {
 
       if (valid_path && is.numeric(current_val)) {
         total_conditional_coefficient <- total_conditional_coefficient + current_val
+        
+        if (!is.null(log_steps)) {
+          log_steps$conditional_coefficients[[condition_item$name]] <- list(
+            condition = condition_item$condition,
+            condition_met = TRUE,
+            coefficient_path = condition_item$coefficient,
+            coefficient_value = current_val
+          )
+        }
       } else {
         warning(paste0("Coefficient path '", condition_item$coefficient,
                        "' for met condition '", condition_item$name,
                        "' is invalid or does not resolve to a numeric value in the model config."))
       }
+    } else if (!is.null(log_steps)) {
+      # Log that condition was not met
+      log_steps$conditional_coefficients[[condition_item$name]] <- list(
+        condition = condition_item$condition,
+        condition_met = FALSE,
+        coefficient_path = condition_item$coefficient,
+        coefficient_value = 0
+      )
     }
   }
   return(total_conditional_coefficient)

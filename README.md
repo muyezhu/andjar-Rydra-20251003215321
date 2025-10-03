@@ -208,3 +208,127 @@ If a condition's expression is TRUE, the numeric value found at the specified `c
 ### Output Transformation
 
 The `output_transformation` section of the YAML configuration file allows you to apply a final transformation to the calculated score. This can be any valid R expression.
+
+## Logging and Debugging
+
+Rydra now includes comprehensive logging functionality to help debug calculations and ensure reproducibility. When enabled, the package creates detailed JSON logs containing all calculation steps, transformations, and intermediate results.
+
+### Enabling Logging
+
+To enable logging, use the `log_calculations` parameter in `rydra_calculate()`:
+
+```r
+result <- rydra_calculate(
+  config_path = "path/to/config.yaml",
+  data = input_data,
+  model_name = "main_model",
+  log_calculations = TRUE,      # Enable logging
+  log_dir = "calculation_logs"  # Directory for log files (default: "rydra_logs")
+)
+```
+
+### Log File Format
+
+Log files are saved with sortable UUID filenames that include timestamps, making it easy to organize and find specific calculations:
+
+- Format: `rydra_log_YYYYMMDD_HHMMSS_[unique_id].json`
+- Example: `rydra_log_20250102_143025_a1b2c3d4.json`
+
+### Log Contents
+
+Each log file contains:
+
+1. **Metadata**:
+   - Timestamp (human-readable and Unix format)
+   - Model name and configuration path
+   - R and Rydra versions
+   - Execution time
+   - System information
+
+2. **Input Data**: The original data passed to the calculation
+
+3. **Configuration**: The model configuration and centering values used
+
+4. **Transformations**:
+   - Applied transformation rules
+   - Resulting transformed data
+
+5. **Calculation Details**:
+   - Baseline intercept
+   - Each coefficient applied with its value and contribution
+   - Factor coefficients with resolved values
+   - Conditional coefficients and whether conditions were met
+   - Base score, factor sum, conditional sum
+   - Total score before output transformation
+   - Output transformation applied
+   - Final result
+
+### Reading Log Files
+
+To examine a log file in R:
+
+```r
+# Install jsonlite if not already installed
+if (!requireNamespace("jsonlite", quietly = TRUE)) {
+  install.packages("jsonlite")
+}
+
+# Read the log file
+log_data <- jsonlite::fromJSON("calculation_logs/rydra_log_20250102_143025_a1b2c3d4.json")
+
+# View the structure
+str(log_data)
+
+# In RStudio, use View for interactive exploration
+View(log_data)
+
+# Access specific parts
+log_data$calculations$final_result
+log_data$calculations$coefficients_applied
+log_data$transformations$transformed_data
+```
+
+### Use Cases for Logging
+
+1. **Debugging**: Trace through each calculation step to identify issues
+2. **Reproducibility**: Store complete calculation records for audit trails
+3. **Testing**: Compare expected vs. actual intermediate values
+4. **Analysis**: Examine how different inputs affect various calculation stages
+5. **Documentation**: Provide detailed records of model behavior
+
+### Example: Batch Processing with Logging
+
+```r
+# Process multiple cases with logging for comparison
+test_cases <- list(
+  list(age = 25, income = 40000, student = 0, employment_status = "Employed"),
+  list(age = 45, income = 80000, student = 0, employment_status = "Self-employed"),
+  list(age = 22, income = 0, student = 1, employment_status = "Unemployed")
+)
+
+results <- list()
+for (i in seq_along(test_cases)) {
+  results[[i]] <- rydra_calculate(
+    config_path = "config.yaml",
+    data = test_cases[[i]],
+    model_name = "main_model",
+    log_calculations = TRUE,
+    log_dir = "batch_logs"
+  )
+}
+
+# All calculations are now logged in the "batch_logs" directory
+# with sortable filenames for easy chronological review
+```
+
+### Performance Considerations
+
+Logging adds minimal overhead to calculations but does require:
+- The `jsonlite` package (suggested dependency)
+- Disk space for log files
+- Small additional processing time
+
+For production use with high-volume processing, consider:
+- Enabling logging only for specific cases or samples
+- Implementing log rotation or cleanup policies
+- Using conditional logging based on error conditions

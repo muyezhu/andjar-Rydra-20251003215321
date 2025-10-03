@@ -16,6 +16,11 @@
 #'        your own list, the default base transformations will not be included
 #'        unless you explicitly add them. Provide `list()` to exclude all defaults
 #'        and use only what's in the YAML if those functions are globally available.
+#' @param log_calculations Logical flag indicating whether the calculation should
+#'        be logged to a JSON file for debugging/reproducibility. Defaults to
+#'        `FALSE`.
+#' @param log_dir Directory where JSON logs should be written when
+#'        `log_calculations` is `TRUE`. Defaults to `tempdir()`.
 #' @export
 #' @examples
 #' \dontrun{
@@ -42,7 +47,8 @@
   exp_transform = Rydra::exp_transform
 )
 
-rydra_calculate <- function(config_path, data, model_name = "plgf_model", transformations = .default_rydra_transformations) {
+rydra_calculate <- function(config_path, data, model_name = "plgf_model", transformations = .default_rydra_transformations,
+                            log_calculations = FALSE, log_dir = tempdir()) {
   # 1. Load and validate configuration
   config <- load_config(config_path)
   validate_config(config, model_name, data)
@@ -50,6 +56,13 @@ rydra_calculate <- function(config_path, data, model_name = "plgf_model", transf
     stop(paste0("Model configuration '", model_name, "' not found in the YAML file."))
   }
   model_config <- config[[model_name]]
+
+  log_enabled <- isTRUE(log_calculations)
+  if (log_enabled && (is.null(log_dir) || !nzchar(log_dir))) {
+    stop("When 'log_calculations' is TRUE, 'log_dir' must be a non-empty string path.")
+  }
+  log_details <- NULL
+  log_time <- NULL
 
   # Ensure data is a list or a single-row data frame, as this function
   # is designed for single-instance calculation based on the example.
@@ -68,6 +81,27 @@ rydra_calculate <- function(config_path, data, model_name = "plgf_model", transf
     stop("'data' must be a list or a data.frame.")
   }
 
+  if (log_enabled) {
+    log_time <- Sys.time()
+    timestamp_iso <- paste0(format(log_time, "%Y-%m-%dT%H:%M:%S", tz = "UTC"), "Z")
+    log_details <- list(
+      timestamp = timestamp_iso,
+      timestamp_unix = as.numeric(log_time),
+      config_path = config_path,
+      model_name = model_name,
+      input_data = data_list,
+      model_configuration = list(
+        intercepts = model_config$intercepts,
+        coefficients = model_config$coefficients,
+        factors = model_config$factors,
+        conditions = model_config$conditions,
+        output_transformation = model_config$output_transformation,
+        transformations = model_config$transformations
+      ),
+      transformation_functions = names(transformations)
+    )
+  }
+
   # 2. Apply transformations
   # Pass the specific model_config for transformation rules,
   # the full config for global elements like 'centering',
@@ -80,23 +114,50 @@ rydra_calculate <- function(config_path, data, model_name = "plgf_model", transf
   )
   transformed_data_list <- as.list(transformed_data_df)
 
+  if (log_enabled) {
+    log_details$transformed_data <- transformed_data_list
+  }
+
   # 3. Calculate sum of coefficients from factors
-  factor_coeffs_sum <- apply_factors(config = config, data = transformed_data_list, model_name = model_name)
+  if (log_enabled) {
+    factor_result <- apply_factors(config = config, data = transformed_data_list, model_name = model_name, capture_details = TRUE)
+    factor_coeffs_sum <- factor_result$sum
+    factor_details <- factor_result$details
+  } else {
+    factor_coeffs_sum <- apply_factors(config = config, data = transformed_data_list, model_name = model_name)
+    factor_details <- NULL
+  }
 
   # 4. Calculate the "base" model prediction
   # Sum of: intercepts.baseline + sum(coefficients * data_values)
 
   # Initialize base_score with baseline intercept
   base_score <- 0
+  base_score_log <- list()
   if (!is.null(model_config$intercepts$baseline) && is.numeric(model_config$intercepts$baseline)) {
     base_score <- model_config$intercepts$baseline
+    if (log_enabled) {
+      base_score_log$intercept <- list(
+        configured_value = model_config$intercepts$baseline,
+        contribution = model_config$intercepts$baseline,
+        defaulted_to_zero = FALSE
+      )
+    }
   } else {
     warning("Baseline intercept (intercepts.baseline) not found or not numeric in model config. Defaulting to 0.")
+    if (log_enabled) {
+      base_score_log$intercept <- list(
+        configured_value = model_config$intercepts$baseline,
+        contribution = 0,
+        defaulted_to_zero = TRUE
+      )
+    }
   }
 
   # Add sum of (coefficients * data_values)
   # These coefficients directly map to variables in the (transformed) data
   if (!is.null(model_config$coefficients) && is.list(model_config$coefficients)) {
+    base_term_details <- list()
     for (coeff_name in names(model_config$coefficients)) {
       coeff_value <- model_config$coefficients[[coeff_name]]
 
@@ -145,13 +206,19 @@ rydra_calculate <- function(config_path, data, model_name = "plgf_model", transf
       # This might require adjusting the example YAML's coefficient names.
       # Let's assume the names in `coefficients` are the *final* variable names to be used.
       data_value_for_coeff <- transformed_data_list[[coeff_name]]
+      applied_value <- NULL
+      contribution_value <- 0
+      applied <- FALSE
 
       if (!is.null(data_value_for_coeff) && is.numeric(data_value_for_coeff) && is.numeric(coeff_value)) {
         if(length(data_value_for_coeff) > 1) {
           warning(paste0("Data value for coefficient '", coeff_name, "' has length > 1. Using the first element."))
           data_value_for_coeff <- data_value_for_coeff[1]
         }
-        base_score <- base_score + (coeff_value * data_value_for_coeff)
+        contribution_value <- coeff_value * data_value_for_coeff
+        base_score <- base_score + contribution_value
+        applied_value <- data_value_for_coeff
+        applied <- TRUE
       } else {
         # This warning will trigger for coefficients like 'afro_caribbean', 'smoking', etc.
         # if they are not present as variables in `transformed_data_list`.
@@ -197,12 +264,31 @@ rydra_calculate <- function(config_path, data, model_name = "plgf_model", transf
         # Coefficients like 'afro_caribbean' are handled by the conditions logic, so they won't be found in transformed_data_list
         # unless they were also created as columns, which is not the case here.
       }
+      if (log_enabled) {
+        base_term_details[[length(base_term_details) + 1]] <- list(
+          name = coeff_name,
+          coefficient = coeff_value,
+          data_value = if (!is.null(applied_value)) applied_value else data_value_for_coeff,
+          applied = applied,
+          contribution = contribution_value
+        )
+      }
+    }
+    if (log_enabled) {
+      base_score_log$terms <- base_term_details
     }
   }
 
   # 5. Calculate sum of conditional coefficients
   #    Pass model_config (which is config[[model_name]]) and transformed_data_list
-  conditional_coeffs_sum <- apply_conditions(model_config = model_config, data = transformed_data_list)
+  if (log_enabled) {
+    conditional_result <- apply_conditions(model_config = model_config, data = transformed_data_list, capture_details = TRUE)
+    conditional_coeffs_sum <- conditional_result$sum
+    conditional_details <- conditional_result$details
+  } else {
+    conditional_coeffs_sum <- apply_conditions(model_config = model_config, data = transformed_data_list)
+    conditional_details <- NULL
+  }
 
   # Sum all components for the total score before output transformation
   total_score <- base_score + factor_coeffs_sum + conditional_coeffs_sum
@@ -221,6 +307,31 @@ rydra_calculate <- function(config_path, data, model_name = "plgf_model", transf
     }, error = function(e) {
       stop(paste0("Error evaluating output transformation '", model_config$output_transformation, "': ", e$message))
     })
+  }
+
+  if (log_enabled) {
+    base_score_log$total <- base_score
+    log_details$results <- list(
+      base_score = base_score_log,
+      factor_coefficients = list(
+        total = factor_coeffs_sum,
+        details = factor_details
+      ),
+      conditional_coefficients = list(
+        total = conditional_coeffs_sum,
+        details = conditional_details
+      ),
+      total_score_before_output = total_score,
+      output_transformation = model_config$output_transformation,
+      final_result = final_result
+    )
+
+    dir.create(log_dir, recursive = TRUE, showWarnings = FALSE)
+    time_prefix <- format(if (is.null(log_time)) Sys.time() else log_time, "%Y%m%dT%H%M%S", tz = "UTC")
+    log_uuid <- uuid::UUIDgenerate(use.time = TRUE)
+    log_details$log_id <- log_uuid
+    log_path <- file.path(log_dir, paste0(time_prefix, "-", log_uuid, ".json"))
+    jsonlite::write_json(log_details, log_path, auto_unbox = TRUE, pretty = TRUE, na = "null")
   }
 
   return(final_result)

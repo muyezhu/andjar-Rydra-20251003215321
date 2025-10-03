@@ -16,6 +16,8 @@
 #'        your own list, the default base transformations will not be included
 #'        unless you explicitly add them. Provide `list()` to exclude all defaults
 #'        and use only what's in the YAML if those functions are globally available.
+#' @param log_path An optional path to a directory where calculation logs
+#'        should be saved as JSON files. If `NULL` (the default), no logs are written.
 #' @export
 #' @examples
 #' \dontrun{
@@ -36,13 +38,13 @@
 # These functions must be exported from the package or otherwise available.
 # Assuming they are exported (which they are, from R/basic_transformations.R)
 .default_rydra_transformations <- list(
-  center_variable = Rydra::center_variable,
-  square_variable = Rydra::square_variable,
-  log_transform = Rydra::log_transform,
-  exp_transform = Rydra::exp_transform
+  center_variable = center_variable,
+  square_variable = square_variable,
+  log_transform = log_transform,
+  exp_transform = exp_transform
 )
 
-rydra_calculate <- function(config_path, data, model_name = "plgf_model", transformations = .default_rydra_transformations) {
+rydra_calculate <- function(config_path, data, model_name = "plgf_model", transformations = .default_rydra_transformations, log_path = NULL) {
   # 1. Load and validate configuration
   config <- load_config(config_path)
   validate_config(config, model_name, data)
@@ -220,6 +222,39 @@ rydra_calculate <- function(config_path, data, model_name = "plgf_model", transf
       final_result <- eval(parse(text = model_config$output_transformation), envir = eval_env_output)
     }, error = function(e) {
       stop(paste0("Error evaluating output transformation '", model_config$output_transformation, "': ", e$message))
+    })
+  }
+
+  # 7. Log the calculation if log_path is provided
+  if (!is.null(log_path)) {
+    log_data <- list(
+      timestamp = Sys.time(),
+      inputs = list(
+        config_path = config_path,
+        original_data = data,
+        model_name = model_name
+      ),
+      config_used = config,
+      intermediate_values = list(
+        data_after_coercion = data_list,
+        transformed_data = transformed_data_list,
+        base_score = base_score,
+        factor_coeffs_sum = factor_coeffs_sum,
+        conditional_coeffs_sum = conditional_coeffs_sum,
+        total_score_before_output_transformation = total_score
+      ),
+      final_result = final_result
+    )
+
+    # Ensure log path exists and write file
+    tryCatch({
+      if (!dir.exists(log_path)) dir.create(log_path, recursive = TRUE)
+      log_filename <- paste0(ulid::ulid_generate(), ".json")
+      full_log_path <- file.path(log_path, log_filename)
+      json_output <- jsonlite::toJSON(log_data, auto_unbox = TRUE, pretty = TRUE, force = TRUE)
+      write(json_output, full_log_path)
+    }, error = function(e) {
+      warning(paste0("Failed to write log file to '", log_path, "': ", e$message))
     })
   }
 
